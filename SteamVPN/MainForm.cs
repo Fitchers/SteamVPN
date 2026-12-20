@@ -7,7 +7,7 @@ namespace SteamVPN;
 
 internal sealed class MainForm : Form
 {
-    private static readonly int[] Speeds = [1, 2, 4, 8, 16];
+    private static readonly int[] Speeds = [0, 1, 2, 4, 8, 16, 32];
 
     private readonly Settings _settings = Settings.Load();
     private readonly SteamNet _net;
@@ -91,14 +91,15 @@ internal sealed class MainForm : Form
                 : "Steam не принял настройку маршрута."));
         };
 
-        foreach (var s in Speeds) _speed.Items.Add($"{s} МБ/с (~{s * 8} Мбит/с)");
+        foreach (var s in Speeds) _speed.Items.Add(s == 0 ? "Авто (рекомендуется)" : $"не больше {s} МБ/с (~{s * 8} Мбит/с)");
         var speedIdx = Array.IndexOf(Speeds, _settings.SpeedMBps);
-        _speed.SelectedIndex = speedIdx >= 0 ? speedIdx : 2;
+        _speed.SelectedIndex = speedIdx >= 0 ? speedIdx : 0;
         _speed.SelectedIndexChanged += (_, _) =>
         {
             _settings.SpeedMBps = Speeds[_speed.SelectedIndex];
             _settings.Save();
-            AppLog.Write($"Скорость канала: {_settings.SpeedMBps} МБ/с. Применится при следующем подключении.");
+            AppLog.Write((_settings.SpeedMBps == 0 ? "Скорость канала: подбирается автоматически." : $"Скорость канала: {_settings.SpeedMBps} МБ/с.") +
+                         " Применится при следующем подключении.");
         };
 
         _shareChk.Checked = _settings.Sharing;
@@ -215,7 +216,7 @@ internal sealed class MainForm : Form
         _relayChk.Location = new Point(0, 4);
         var speedLbl = new Label { Text = "Скорость канала:", AutoSize = true, Location = new Point(0, 36) };
         _speed.Location = new Point(130, 32);
-        _speed.Width = 200;
+        _speed.Width = 230;
         var speedHint = new Label { Text = "если сайты тормозят или рвутся — уменьшите", AutoSize = true, Location = new Point(340, 36), ForeColor = SystemColors.GrayText };
         opts.Controls.AddRange([_relayChk, speedLbl, _speed, speedHint]);
         _log.Dock = DockStyle.Fill;
@@ -323,6 +324,7 @@ internal sealed class MainForm : Form
         {
             ClientService.State.Connecting => $"Подключаемся к {name}…",
             ClientService.State.Connected => $"● Интернет идёт через {name}" + (_client.Route is { Length: > 0 } r && r != "…" ? $" · {r}" : "") +
+                                              (_client.Stats is { } st ? " · " + StatsText(st) : "") +
                                               (_client.VpnRunning ? "" : " · адаптер не запущен") + "\n" + rates,
             ClientService.State.Reconnecting => $"Связь с {name} потеряна, переподключаемся… (интернет заблокирован, чтобы не светить ваш IP)",
             _ => string.IsNullOrEmpty(_client.LastError) ? "Не подключено — интернет идёт напрямую." : _client.LastError,
@@ -471,7 +473,7 @@ internal sealed class MainForm : Form
             var (id, p) = peers[i];
             var it = _peers.Items[i];
             it.SubItems[0].Text = HostService.Name(new SteamId { Value = id });
-            it.SubItems[1].Text = p.Route;
+            it.SubItems[1].Text = p.Link.Stats is { } st ? $"{p.Route} · {StatsText(st)}" : p.Route;
             it.SubItems[2].Text = Fmt(p.Session.Traffic.Down);
             it.SubItems[3].Text = Fmt(p.Session.Traffic.Up);
             it.SubItems[4].Text = p.Session.OpenStreams.ToString();
@@ -484,6 +486,11 @@ internal sealed class MainForm : Form
             : string.Join("\n\n", _host.Peers.Values.Select(p => HostService.Name(p.Link.Peer) + ":\n" + p.Details));
         MessageBox.Show(this, string.IsNullOrWhiteSpace(text) ? "Нет активных соединений." : text, "Подробности соединения Steam");
     }
+
+    /// <summary>«пинг 45 мс · потери 0% · канал 6.2 МБ/с (авто)»</summary>
+    private static string StatsText(NetStats s) =>
+        $"пинг {s.Ping} мс · потери {(s.LossPercent < 0 ? "?" : s.LossPercent.ToString("0.#"))}% · канал {Fmt(s.RateTarget)}/с" +
+        (s.Auto ? " (авто)" : "");
 
     private static string Fmt(long b) => b switch
     {

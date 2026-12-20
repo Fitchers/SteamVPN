@@ -32,7 +32,7 @@ internal sealed class SteamNet : IDisposable
         {
             SteamNetworkingUtils.InitRelayNetworkAccess();
             // Буфер отправки побольше: в туннеле много параллельных потоков
-            NetConfigs.SetGlobal(NetConfigs.SendBufferSize, 32 * 1024 * 1024);
+            NetConfigs.SetGlobal(NetConfigs.SendBufferSize, 64 * 1024 * 1024);
         });
     }
 
@@ -296,7 +296,7 @@ internal sealed class SteamNet : IDisposable
                 _presenceListen?.Receive(16);
                 _presenceHandler?.Cleanup();
                 PumpProbes();
-                foreach (var l in _links) busy |= l.Flush();
+                foreach (var l in _links) { busy |= l.Flush(); l.Tune(); }
             }
             catch { }
             if (!busy) Thread.Sleep(1);
@@ -403,11 +403,78 @@ internal sealed class PeerLink : ILink
     /// <summary>Подробности соединения от Steam (маршрут, пинг, скорость). Вызывать через Post.</summary>
     internal string DetailedStatus() { try { return Connection.DetailedStatus() ?? ""; } catch { return ""; } }
 
-    /// <summary>Задать скорость отправки этого соединения, байт/с (сетевой поток).</summary>
-    internal void SetSendRate(int bytesPerSec)
+    // ---------------- Скорость отправки ----------------
+    // Steam отправляет ровно с заданной скоростью и сам под канал не подстраивается: если задать больше,
+    // чем тянет интернет, лишние пакеты теряются, Steam шлёт их заново, и реальная скорость падает.
+    // Поэтому подбираем скорость сами (как TCP): растём, пока нет потерь и пинг не растёт, при потерях — сбавляем.
+
+    public const int MinRate = 256 * 1024;
+    private int _rateCap = 4 * 1024 * 1024;
+    private bool _autoRate = true;
+    private double _rate;
+    private int _basePing = int.MaxValue;
+    private long _lastTune;
+    private int _statsFailures;
+
+    /// <summary>Последняя статистика Steam по соединению (для окна).</summary>
+    public volatile NetStats? Stats;
+
+    /// <summary>Скорость отправки (байт/с): auto — подбирать до cap, иначе держать cap (сетевой поток).</summary>
+    internal void SetSendRate(int cap, bool auto)
     {
-        NetConfigs.SetConnection(Connection, NetConfigs.SendRateMin, bytesPerSec);
-        NetConfigs.SetConnection(Connection, NetConfigs.SendRateMax, bytesPerSec);
+        _rateCap = Math.Max(MinRate, cap);
+        _autoRate = auto;
+        // Автоподбор начинаем с 2 МБ/с: быстро растёт сам, если канал позволяет
+        _rate = auto ? Math.Min(_rateCap, 2 * 1024 * 1024) : _rateCap;
+        ApplyRate();
+    }
+
+    private void ApplyRate()
+    {
+        int r = (int)_rate;
+        NetConfigs.SetConnection(Connection, NetConfigs.SendRateMin, r);
+        NetConfigs.SetConnection(Connection, NetConfigs.SendRateMax, r);
+    }
+
+    /// <summary>Раз в полсекунды (сетевой поток): статистика и подстройка скорости.</summary>
+    internal void Tune()
+    {
+        if (_closed) return;
+        long now = Environment.TickCount64;
+        if (now - _lastTune < 500) return;
+        _lastTune = now;
+
+        var s = NetConfigs.QuickStatus(Connection);
+        if (s == null)
+        {
+            // Steam не отдаёт статистику — подбирать не по чему: держим разумную фиксированную скорость
+            if (++_statsFailures == 6 && _autoRate)
+            {
+                _rate = Math.Min(_rateCap, 8 * 1024 * 1024);
+                ApplyRate();
+                AppLog.Write("Steam не сообщает статистику соединения — скорость канала зафиксирована на 8 МБ/с.");
+            }
+            return;
+        }
+        _statsFailures = 0;
+        if (_rate <= 0) _rate = _rateCap;
+        if (s.Ping > 0 && s.Ping < _basePing) _basePing = s.Ping;
+
+        if (_autoRate)
+        {
+            // Качество — доля дошедших пакетов (1 = 100%); -1 — Steam ещё не знает
+            double loss = 0;
+            if (s.QualityLocal >= 0) loss = Math.Max(loss, 1 - s.QualityLocal);
+            if (s.QualityRemote >= 0) loss = Math.Max(loss, 1 - s.QualityRemote);
+            bool pingGrew = _basePing != int.MaxValue && s.Ping > _basePing * 1.5 + 40;
+            bool limited = s.OutBytesPerSec > _rate * 0.7; // упираемся в заданную скорость — есть смысл расти
+
+            if (loss > 0.02 || pingGrew) _rate = Math.Max(MinRate, _rate * 0.8);
+            else if (limited) _rate = Math.Min(_rateCap, _rate * 1.15);
+            ApplyRate();
+        }
+
+        Stats = s with { RateTarget = (int)_rate, Auto = _autoRate };
     }
 
     public void Close(string reason) => _net.Post(() => CloseInternal(reason));
@@ -449,6 +516,31 @@ internal static class NetConfigs
         catch { return false; }
     }
 
+    /// <summary>Быстрая статистика соединения (пинг, качество, скорость, очереди) или null.</summary>
+    public static unsafe NetStats? QuickStatus(Connection c)
+    {
+        try
+        {
+            // Буфер с запасом: размер структуры в новых версиях Steam может быть больше
+            byte* b = stackalloc byte[512];
+            new Span<byte>(b, 512).Clear();
+            if (!SteamAPI_ISteamNetworkingSockets_GetQuickConnectionStatus(SteamAPI_SteamNetworkingSockets_v008(), c.Id, (IntPtr)b)) return null;
+            int ping = *(int*)(b + 4);
+            float ql = *(float*)(b + 8), qr = *(float*)(b + 12);
+            if (ping < 0 || ping > 100_000 || ql > 1.01f || qr > 1.01f) return null; // структура не та — не доверяем
+            return new NetStats(ping, ql, qr, *(float*)(b + 20), *(float*)(b + 28), *(int*)(b + 32),
+                *(int*)(b + 40), *(int*)(b + 44), *(long*)(b + 48) / 1000);
+        }
+        catch { return null; }
+    }
+
+    [DllImport("steam_api64", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr SteamAPI_SteamNetworkingSockets_v008();
+
+    [DllImport("steam_api64", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    private static extern bool SteamAPI_ISteamNetworkingSockets_GetQuickConnectionStatus(IntPtr self, uint conn, IntPtr stats);
+
     public static bool SetConnection(Connection c, int config, int value)
     {
         try { return SteamAPI_ISteamNetworkingUtils_SetConnectionConfigValueInt32(SteamAPI_SteamNetworkingUtils_v003(), c.Id, config, value); }
@@ -465,4 +557,22 @@ internal static class NetConfigs
     [DllImport("steam_api64", CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.I1)]
     private static extern bool SteamAPI_ISteamNetworkingUtils_SetConnectionConfigValueInt32(IntPtr self, uint conn, int config, int value);
+}
+
+/// <summary>Статистика соединения Steam: пинг (мс), качество (доля дошедших пакетов, -1 — неизвестно), скорости (байт/с), очереди.</summary>
+internal sealed record NetStats(int Ping, float QualityLocal, float QualityRemote, float OutBytesPerSec, float InBytesPerSec,
+    int SendRate, int PendingReliable, int SentUnacked, long QueueMs)
+{
+    public int RateTarget { get; init; }
+    public bool Auto { get; init; }
+
+    /// <summary>Потери пакетов, % (худшее из двух направлений), или -1.</summary>
+    public double LossPercent
+    {
+        get
+        {
+            double q = Math.Min(QualityLocal < 0 ? 1 : QualityLocal, QualityRemote < 0 ? 1 : QualityRemote);
+            return QualityLocal < 0 && QualityRemote < 0 ? -1 : Math.Max(0, (1 - q) * 100);
+        }
+    }
 }

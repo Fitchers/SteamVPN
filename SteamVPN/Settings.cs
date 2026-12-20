@@ -22,8 +22,17 @@ internal sealed class Settings
     /// <summary>Только через ретрансляторы Valve: провайдер и собеседник не видят IP друг друга.</summary>
     public bool RelayOnly { get; set; } = true;
 
-    /// <summary>Скорость канала, МБ/с (байт/с = значение × 1 048 576).</summary>
-    public int SpeedMBps { get; set; } = 4;
+    /// <summary>Скорость канала, МБ/с (байт/с = значение × 1 048 576); 0 — подбирать автоматически.</summary>
+    public int SpeedMBps { get; set; } = 0;
+
+    /// <summary>Версия настроек скорости (для одноразового перехода на «Авто»).</summary>
+    public int RateVersion { get; set; } = 1;
+
+    /// <summary>Потолок для автоподбора скорости, байт/с.</summary>
+    public const int AutoCap = 128 * 1024 * 1024;
+
+    /// <summary>Потолок скорости (байт/с) и включён ли автоподбор.</summary>
+    public (int Cap, bool Auto) Rate => SpeedMBps <= 0 ? (AutoCap, true) : (SpeedMBps * 1024 * 1024, false);
 
     /// <summary>У кого сидели в прошлый раз.</summary>
     public ulong LastHost { get; set; }
@@ -33,7 +42,12 @@ internal sealed class Settings
         try
         {
             if (File.Exists(FilePath))
-                return JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new Settings();
+            {
+                var s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new Settings();
+                // 0.2.2: появился автоподбор скорости — переводим на него всех, кто выбирал вручную раньше
+                if (s.RateVersion < 1) { s.SpeedMBps = 0; s.RateVersion = 1; s.Save(); }
+                return s;
+            }
         }
         catch { }
         return new Settings();

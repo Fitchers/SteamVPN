@@ -37,9 +37,9 @@ internal static class Proto
     public const byte PresenceClaim = 0x20;
 
     /// <summary>Окно потока: столько байт можно отправить без подтверждения.</summary>
-    public const int Window = 1024 * 1024;
+    public const int Window = 4 * 1024 * 1024;
     /// <summary>Размер куска данных в одном сообщении.</summary>
-    public const int Chunk = 16 * 1024;
+    public const int Chunk = 32 * 1024;
     /// <summary>Подтверждаем получение, когда накопилось столько байт.</summary>
     public const int AckEvery = 64 * 1024;
 

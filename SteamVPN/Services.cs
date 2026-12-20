@@ -143,8 +143,11 @@ internal sealed class HostService
         Peers[claimed.Value] = peer;
 
         int want = (int)Math.Max(256 * 1024u, BinaryPrimitives.ReadUInt32BigEndian(msg.AsSpan(2)));
-        int rate = Math.Min(want, _settings.SpeedMBps * 1024 * 1024);
-        link.SetSendRate(rate);
+        // Потолок — меньшее из желаемого другом и нашего; если хоть кто-то выбрал фиксированную скорость, держим её
+        var (myCap, myAuto) = _settings.Rate;
+        int rate = Math.Min(want, myCap);
+        bool auto = myAuto && msg[1] >= Proto.Version && (msg.Length < 16 + tlen + 1 || msg[16 + tlen] == 1);
+        link.SetSendRate(rate, auto);
         var w = new byte[6];
         w[0] = Proto.Welcome; w[1] = Proto.Version;
         BinaryPrimitives.WriteUInt32BigEndian(w.AsSpan(2), (uint)rate);
@@ -200,6 +203,7 @@ internal sealed class ClientService : IDisposable
     public SteamId Host => _host;
     public string Route { get; private set; } = "";
     public string Details { get; private set; } = "";
+    public NetStats? Stats => _link?.Stats;
     public Traffic? Traffic => _session?.Traffic;
     public int OpenStreams => _session?.OpenStreams ?? 0;
     public bool VpnRunning => _singBox.Running;
@@ -261,9 +265,10 @@ internal sealed class ClientService : IDisposable
             connected: link =>
             {
                 _link = link;
-                int rate = _settings.SpeedMBps * 1024 * 1024;
-                link.SetSendRate(rate);
-                var h = new byte[16 + ticket.Length];
+                var (rate, auto) = _settings.Rate;
+                link.SetSendRate(rate, auto);
+                var h = new byte[16 + ticket.Length + 1];
+                h[^1] = auto ? (byte)1 : (byte)0; // хочет ли друг автоподбор (в конце, после билета)
                 h[0] = Proto.Hello; h[1] = Proto.Version;
                 BinaryPrimitives.WriteUInt32BigEndian(h.AsSpan(2), (uint)rate);
                 BinaryPrimitives.WriteUInt64BigEndian(h.AsSpan(6), SteamClient.SteamId.Value);
