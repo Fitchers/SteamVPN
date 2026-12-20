@@ -72,6 +72,7 @@ internal sealed class SteamNet : IDisposable
 
     public const int PresencePort = 4243;
     private SocketManager? _presenceListen;
+    private PresenceHandler? _presenceHandler;
     private readonly List<(ConnectionManager Cm, ProbeHandler H)> _probes = new(); // только из сетевого потока
 
     /// <summary>Отвечать друзьям на проверку присутствия. answer(SteamID) — ответ для этого друга.</summary>
@@ -79,29 +80,44 @@ internal sealed class SteamNet : IDisposable
     {
         if (_presenceListen != null) return;
         var sm = SteamNetworkingSockets.CreateRelaySocket<SocketManager>(PresencePort);
-        sm.Interface = new PresenceHandler(answer);
+        _presenceHandler = new PresenceHandler(answer);
+        sm.Interface = _presenceHandler;
         _presenceListen = sm;
     });
 
     private sealed class PresenceHandler(Func<SteamId, byte[]> answer) : ISocketManager
     {
-        public void OnConnecting(Connection c, ConnectionInfo info)
+        // Steam не сообщает SteamID подключившегося (приходит 0), поэтому клиент сам пишет, кто он.
+        // Ответ на ложную заявку раскрывает только «раздаёт ли» и «разрешён ли этот SteamID» — не секрет.
+        private readonly Dictionary<uint, DateTime> _open = new();
+
+        public void OnConnecting(Connection c, ConnectionInfo info) => c.Accept();
+        public void OnConnected(Connection c, ConnectionInfo info) => _open[c.Id] = DateTime.UtcNow;
+
+        public void OnDisconnected(Connection c, ConnectionInfo info)
         {
-            SteamId id = info.Identity.SteamId;
-            bool friend = false;
-            try { friend = new Friend(id).IsFriend; } catch { }
-            if (friend) c.Accept(); else c.Close(false, 0, "not a friend");
+            _open.Remove(c.Id);
+            c.Close();
         }
 
-        public void OnConnected(Connection c, ConnectionInfo info)
+        public unsafe void OnMessage(Connection c, NetIdentity identity, IntPtr data, int size, long messageNum, long recvTime, int channel)
         {
-            c.SendMessage(answer(info.Identity.SteamId), SendType.Reliable | SendType.NoNagle);
-            // Ответ ушёл — дальше соединение не нужно (linger: Steam сначала доставит ответ)
-            c.Close(true, 0, "done");
+            var m = new ReadOnlySpan<byte>((void*)data, size);
+            if (m.Length >= 10 && m[0] == Proto.PresenceClaim)
+            {
+                var claimed = new SteamId { Value = System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(m[2..]) };
+                c.SendMessage(answer(claimed), SendType.Reliable | SendType.NoNagle);
+            }
+            _open.Remove(c.Id);
+            c.Close(true, 0, "done"); // linger: Steam сначала доставит ответ
         }
 
-        public void OnDisconnected(Connection c, ConnectionInfo info) => c.Close();
-        public void OnMessage(Connection c, NetIdentity identity, IntPtr data, int size, long messageNum, long recvTime, int channel) { }
+        /// <summary>Закрыть соединения, которые так ничего и не спросили.</summary>
+        public void Cleanup()
+        {
+            foreach (var (id, t) in _open.ToList())
+                if (DateTime.UtcNow - t > TimeSpan.FromSeconds(15)) { _open.Remove(id); ((Connection)id).Close(); }
+        }
     }
 
     /// <summary>Спросить у друга, запущен ли SteamVPN и раздаёт ли он. result(null) — не ответил.</summary>
@@ -110,7 +126,7 @@ internal sealed class SteamNet : IDisposable
         // Не больше одной проверки одного друга одновременно
         if (_probes.Any(p => p.H.Friend == friend)) return;
         var cm = SteamNetworkingSockets.ConnectRelay<ConnectionManager>(friend, PresencePort);
-        var h = new ProbeHandler(friend, result) { Started = DateTime.UtcNow };
+        var h = new ProbeHandler(friend, result) { Started = DateTime.UtcNow, Manager = cm };
         cm.Interface = h;
         _probes.Add((cm, h));
     });
@@ -120,6 +136,7 @@ internal sealed class SteamNet : IDisposable
         public SteamId Friend => friend;
         public DateTime Started;
         public bool Done;
+        public ConnectionManager? Manager;
 
         public void Finish(byte[]? answer)
         {
@@ -129,7 +146,15 @@ internal sealed class SteamNet : IDisposable
         }
 
         public void OnConnecting(ConnectionInfo info) { }
-        public void OnConnected(ConnectionInfo info) { }
+        public void OnConnected(ConnectionInfo info)
+        {
+            var claim = new byte[10];
+            claim[0] = Proto.PresenceClaim;
+            claim[1] = Proto.Version;
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(claim.AsSpan(2), SteamClient.SteamId.Value);
+            Manager?.Connection.SendMessage(claim, SendType.Reliable | SendType.NoNagle);
+        }
+
         public void OnDisconnected(ConnectionInfo info) => Finish(null);
 
         public unsafe void OnMessage(IntPtr data, int size, long messageNum, long recvTime, int channel)
@@ -160,11 +185,12 @@ internal sealed class SteamNet : IDisposable
     {
         private readonly Dictionary<uint, PeerLink> _byConn = new();
 
+        // Steam не сообщает SteamID подключившегося (приходит 0) — принимаем, а кто это и пускать ли,
+        // решает вход по билету Steam в первом сообщении (HostService)
         public void OnConnecting(Connection c, ConnectionInfo info)
         {
-            SteamId id = info.Identity.SteamId;
-            if (accept(id)) c.Accept();
-            else c.Close(false, 0, "not allowed");
+            if (accept(default)) c.Accept();
+            else c.Close(false, 0, "not sharing");
         }
 
         public void OnConnected(Connection c, ConnectionInfo info)
@@ -268,6 +294,7 @@ internal sealed class SteamNet : IDisposable
                     _outgoing?.Receive(256);
                 }
                 _presenceListen?.Receive(16);
+                _presenceHandler?.Cleanup();
                 PumpProbes();
                 foreach (var l in _links) busy |= l.Flush();
             }
@@ -313,7 +340,7 @@ internal sealed class PeerLink : ILink
     private long _queuedBytes;
 
     public Connection Connection { get; }
-    public SteamId Peer { get; }
+    public SteamId Peer { get; internal set; }
     public bool Incoming { get; }
     public Action<byte[]>? Handler { get; set; }
     public bool Closed => _closed;
@@ -384,6 +411,15 @@ internal sealed class PeerLink : ILink
     }
 
     public void Close(string reason) => _net.Post(() => CloseInternal(reason));
+
+    /// <summary>Закрыть, сначала доставив всё из очереди (например, отказ с причиной).</summary>
+    public void CloseAfterSend(string reason) => _net.Post(() =>
+    {
+        if (_closed) return;
+        Flush();
+        _closed = true;
+        try { Connection.Close(true, 0, reason); } catch { }
+    });
 
     internal void CloseInternal(string reason)
     {

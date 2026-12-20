@@ -139,6 +139,46 @@ internal static class SelfTest
         return failures == 0 ? 0 : 1;
     }
 
+    /// <summary>--selftest-steam: билет входа Steam — выдать и проверить (как это делает раздающий).</summary>
+    public static int RunSteamAuth(string reportPath)
+    {
+        var sb = new StringBuilder();
+        void Line(string s) { sb.AppendLine(s); }
+        int code = 1;
+        try
+        {
+            Steamworks.SteamClient.Init(Program.AppId, asyncCallbacks: false);
+            using var cts = new CancellationTokenSource();
+            var pump = Task.Run(async () => { while (!cts.IsCancellationRequested) { Steamworks.SteamClient.RunCallbacks(); await Task.Delay(10); } });
+            var me = Steamworks.SteamClient.SteamId;
+            Line($"Steam: {Steamworks.SteamClient.Name} ({me.Value})");
+
+            var ticket = Steamworks.SteamUser.GetAuthSessionTicketAsync(10).GetAwaiter().GetResult();
+            Line($"Билет: {(ticket?.Data?.Length ?? 0)} байт");
+            if (ticket?.Data is { Length: > 0 } data)
+            {
+                var validated = new TaskCompletionSource<Steamworks.AuthResponse>();
+                Steamworks.SteamUser.OnValidateAuthTicketResponse += (id, owner, resp) => { if (id == me) validated.TrySetResult(resp); };
+                var begin = Steamworks.SteamUser.BeginAuthSession(data, me);
+                Line($"BeginAuthSession со своим SteamID: {begin}");
+                var wrong = Steamworks.SteamUser.BeginAuthSession(data, new Steamworks.SteamId { Value = me.Value + 1 });
+                Line($"BeginAuthSession с чужим SteamID (должно быть не OK): {wrong}");
+                var v = validated.Task.Wait(15000) ? validated.Task.Result.ToString() : "нет ответа за 15 с";
+                Line($"ValidateAuthTicketResponse: {v}");
+                Steamworks.SteamUser.EndAuthSession(me);
+                ticket.Cancel();
+                code = begin == Steamworks.BeginAuthResult.OK && wrong != Steamworks.BeginAuthResult.OK ? 0 : 1;
+            }
+            cts.Cancel();
+            pump.Wait(1000);
+            Steamworks.SteamClient.Shutdown();
+        }
+        catch (Exception e) { Line("Ошибка: " + e); }
+        Line(code == 0 ? "ИТОГ: вход по билету работает" : "ИТОГ: проблема");
+        File.WriteAllText(reportPath, sb.ToString());
+        return code;
+    }
+
     private static async Task<(int Code, string Out, string Err)> Curl(string url, string? proxy, string extra = "")
     {
         var args = $"-sS --max-time 60 {extra} {(proxy != null ? $"--proxy {proxy}" : "")} \"{url}\"";

@@ -31,6 +31,17 @@ internal sealed class HostService
         _net = net;
         _settings = settings;
         _allowed = new HashSet<ulong>(settings.Allowed);
+        // Steam окончательно проверил билет: если нет — отключаем
+        SteamUser.OnValidateAuthTicketResponse += (id, owner, resp) =>
+        {
+            // «Билет отменён» и т.п. приходят и при обычном переподключении — отключаем только за поддельный билет
+            if (resp is not (AuthResponse.AuthTicketInvalid or AuthResponse.AuthTicketInvalidAlreadyUsed)) return;
+            if (Peers.TryGetValue(id.Value, out var p))
+            {
+                AppLog.Write($"Steam не подтвердил вход {Name(id)} ({resp}) — отключаем.");
+                p.Link.Close("auth failed");
+            }
+        };
     }
 
     public bool IsAllowed(ulong id) => _allowed.Contains(id);
@@ -61,45 +72,95 @@ internal sealed class HostService
         AppLog.Write("Раздача выключена.");
     }
 
-    private bool Accept(SteamId id)
-    {
-        bool ok = Enabled && _allowed.Contains(id.Value);
-        if (!ok) AppLog.Write($"Отклонено подключение: {Name(id)} — нет в списке разрешённых.");
-        return ok;
-    }
+    private bool Accept(SteamId _) => Enabled;
 
     private Action<byte[]> Connected(PeerLink link)
     {
-        var session = new ExitSession(link);
-        var peer = new Peer { Link = link, Session = session };
-        if (Peers.TryRemove(link.Peer.Value, out var old)) { old.Session.Dispose(); old.Link.Close("replaced"); }
-        Peers[link.Peer.Value] = peer;
-        AppLog.Write($"Подключился {Name(link.Peer)}.");
+        // Кто подключился, узнаём из первого сообщения: SteamID + билет Steam, который проверяет сам Steam
+        Peer? peer = null;
+        var deadline = new System.Threading.Timer(_ => { if (peer == null) link.Close("no hello"); }, null, 20000, Timeout.Infinite);
         return msg =>
         {
-            if (!peer.Greeted)
-            {
-                if (msg[0] != Proto.Hello || msg.Length < 6) { link.Close("bad hello"); return; }
-                peer.Greeted = true;
-                int want = (int)Math.Max(256 * 1024u, BinaryPrimitives.ReadUInt32BigEndian(msg.AsSpan(2)));
-                int rate = Math.Min(want, _settings.SpeedMBps * 1024 * 1024);
-                link.SetSendRate(rate);
-                var w = new byte[6];
-                w[0] = Proto.Welcome; w[1] = Proto.Version;
-                BinaryPrimitives.WriteUInt32BigEndian(w.AsSpan(2), (uint)rate);
-                link.SendReliable(w);
-                return;
-            }
-            session.OnMessage(msg);
+            if (peer != null) { peer.Session.OnMessage(msg); return; }
+            deadline.Dispose();
+            peer = Authenticate(link, msg);
         };
+    }
+
+    private void Deny(PeerLink link, byte code)
+    {
+        link.SendReliable([Proto.Denied, code]);
+        link.CloseAfterSend("denied");
+    }
+
+    private Peer? Authenticate(PeerLink link, byte[] msg)
+    {
+        if (msg.Length < 2 || msg[0] != Proto.Hello) { link.Close("bad hello"); return null; }
+        if (msg[1] < Proto.Version || msg.Length < 16)
+        {
+            AppLog.Write("Отклонено подключение: у друга старая версия SteamVPN.");
+            Deny(link, Proto.DenyOldVersion);
+            return null;
+        }
+        var claimed = new SteamId { Value = BinaryPrimitives.ReadUInt64BigEndian(msg.AsSpan(6)) };
+        int tlen = BinaryPrimitives.ReadUInt16BigEndian(msg.AsSpan(14));
+        if (msg.Length < 16 + tlen || tlen == 0) { Deny(link, Proto.DenyAuthFailed); return null; }
+        var ticket = msg.AsSpan(16, tlen).ToArray();
+
+        // Старую сессию этого же друга (переподключение) закрываем до проверки билета
+        if (Peers.TryRemove(claimed.Value, out var old))
+        {
+            old.Session.Dispose();
+            old.Link.Close("replaced");
+            try { SteamUser.EndAuthSession(claimed); } catch { }
+        }
+
+        BeginAuthResult auth;
+        try { auth = SteamUser.BeginAuthSession(ticket, claimed); }
+        catch { auth = BeginAuthResult.InvalidTicket; }
+        if (auth != BeginAuthResult.OK)
+        {
+            AppLog.Write($"Отклонено подключение: Steam не подтвердил, что это {Name(claimed)} ({auth}).");
+            Deny(link, Proto.DenyAuthFailed);
+            return null;
+        }
+        if (!Enabled)
+        {
+            SteamUser.EndAuthSession(claimed);
+            Deny(link, Proto.DenyNotSharing);
+            return null;
+        }
+        if (!_allowed.Contains(claimed.Value))
+        {
+            SteamUser.EndAuthSession(claimed);
+            AppLog.Write($"Отклонено подключение: {Name(claimed)} нет в списке разрешённых. Отметьте его на вкладке «Раздавать интернет».");
+            Deny(link, Proto.DenyNotAllowed);
+            return null;
+        }
+
+        link.Peer = claimed;
+        var peer = new Peer { Link = link, Session = new ExitSession(link), Greeted = true };
+        Peers[claimed.Value] = peer;
+
+        int want = (int)Math.Max(256 * 1024u, BinaryPrimitives.ReadUInt32BigEndian(msg.AsSpan(2)));
+        int rate = Math.Min(want, _settings.SpeedMBps * 1024 * 1024);
+        link.SetSendRate(rate);
+        var w = new byte[6];
+        w[0] = Proto.Welcome; w[1] = Proto.Version;
+        BinaryPrimitives.WriteUInt32BigEndian(w.AsSpan(2), (uint)rate);
+        link.SendReliable(w);
+        AppLog.Write($"Подключился {Name(claimed)}.");
+        return peer;
     }
 
     private void Disconnected(PeerLink link, string reason)
     {
+        if (link.Peer.Value == 0) return; // так и не вошёл
         if (Peers.TryGetValue(link.Peer.Value, out var p) && ReferenceEquals(p.Link, link))
         {
             Peers.TryRemove(link.Peer.Value, out _);
             p.Session.Dispose();
+            try { SteamUser.EndAuthSession(link.Peer); } catch { }
             AppLog.Write($"Отключился {Name(link.Peer)}.");
         }
     }
@@ -133,6 +194,7 @@ internal sealed class ClientService : IDisposable
     private DateTime _nextRetry;
     private int _attempt;
     private System.Threading.Timer? _welcomeTimer;
+    private AuthTicket? _ticket;
 
     public State Current { get; private set; } = State.Idle;
     public SteamId Host => _host;
@@ -166,22 +228,47 @@ internal sealed class ClientService : IDisposable
         LastError = "";
         _attempt = 0;
         AppLog.Write($"Подключаемся к {HostService.Name(host)}…");
-        Dial();
+        _ = Dial();
     }
 
-    private void Dial()
+    /// <summary>Свежий билет Steam для входа (каждый билет годится на одно подключение).</summary>
+    private async Task<byte[]?> NewTicketAsync()
+    {
+        try { _ticket?.Cancel(); } catch { }
+        _ticket = null;
+        try
+        {
+            _ticket = await SteamUser.GetAuthSessionTicketAsync(10);
+            return _ticket?.Data;
+        }
+        catch { return null; }
+    }
+
+    private async Task Dial()
     {
         _attempt++;
         var session = _session!;
+        var ticket = await NewTicketAsync();
+        if (Current == State.Idle || !ReferenceEquals(session, _session)) return;
+        if (ticket == null || ticket.Length == 0)
+        {
+            LastError = "Steam не выдал билет входа. Проверьте, что Steam в сети, и попробуйте ещё раз.";
+            AppLog.Write(LastError);
+            Disconnect(quiet: true);
+            return;
+        }
         _net.Connect(_host,
             connected: link =>
             {
                 _link = link;
                 int rate = _settings.SpeedMBps * 1024 * 1024;
                 link.SetSendRate(rate);
-                var h = new byte[6];
+                var h = new byte[16 + ticket.Length];
                 h[0] = Proto.Hello; h[1] = Proto.Version;
                 BinaryPrimitives.WriteUInt32BigEndian(h.AsSpan(2), (uint)rate);
+                BinaryPrimitives.WriteUInt64BigEndian(h.AsSpan(6), SteamClient.SteamId.Value);
+                BinaryPrimitives.WriteUInt16BigEndian(h.AsSpan(14), (ushort)ticket.Length);
+                ticket.CopyTo(h, 16);
                 link.SendReliable(h);
                 _welcomeTimer?.Dispose();
                 _welcomeTimer = new System.Threading.Timer(_ =>
@@ -200,6 +287,7 @@ internal sealed class ClientService : IDisposable
                 if (!_greeted)
                 {
                     if (msg[0] == Proto.Welcome) { _greeted = true; OnWelcome(); }
+                    else if (msg[0] == Proto.Denied && msg.Length >= 2) OnDenied(msg[1]);
                     return;
                 }
                 session.OnMessage(msg);
@@ -207,6 +295,21 @@ internal sealed class ClientService : IDisposable
     }
 
     private volatile bool _greeted;
+
+    private void OnDenied(byte code)
+    {
+        var name = HostService.Name(_host);
+        LastError = code switch
+        {
+            Proto.DenyNotSharing => $"{name} не включил раздачу. Попросите включить «Раздавать мой интернет…».",
+            Proto.DenyNotAllowed => $"{name} ещё не разрешил вам подключаться: попросите отметить вас на вкладке «Раздавать интернет».",
+            Proto.DenyAuthFailed => "Steam не подтвердил ваш вход. Перезапустите Steam и SteamVPN и попробуйте снова.",
+            Proto.DenyOldVersion => $"У {name} другая версия SteamVPN. Обновитесь оба: кнопка «Проверить обновления».",
+            _ => $"{name} отказал в подключении (код {code}).",
+        };
+        AppLog.Write(LastError);
+        Disconnect(quiet: true);
+    }
 
     private void OnWelcome()
     {
@@ -269,7 +372,7 @@ internal sealed class ClientService : IDisposable
                 return;
             }
             _nextRetry = default;
-            Dial();
+            _ = Dial();
         }
     }
 
@@ -288,6 +391,8 @@ internal sealed class ClientService : IDisposable
         _welcomeTimer = null;
         _singBox.Stop();
         _net.Disconnect();
+        try { _ticket?.Cancel(); } catch { }
+        _ticket = null;
         _link = null;
         _session?.Dispose();
         _session = null;

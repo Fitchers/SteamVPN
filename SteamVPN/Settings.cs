@@ -72,8 +72,17 @@ internal static class AppLog
                 File.AppendAllText(FilePath, $"{DateTime.Now:yyyy-MM-dd} {l}{Environment.NewLine}");
             }
         }
-        catch { }
+        catch (Exception e)
+        {
+            if (!_fileErrorShown)
+            {
+                _fileErrorShown = true;
+                Queue.Enqueue($"{DateTime.Now:HH:mm:ss}  Не удалось записать журнал в файл {FilePath}: {e.GetType().Name}: {e.Message}");
+            }
+        }
     }
+
+    private static bool _fileErrorShown;
 
     public static IEnumerable<string> Drain()
     {

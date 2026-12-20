@@ -12,7 +12,8 @@ namespace SteamVPN.Tunnel;
 /// </summary>
 internal static class Proto
 {
-    public const byte Version = 1;
+    /// <summary>2 — вход по билету Steam (Steam не отдаёт программе SteamID подключившегося).</summary>
+    public const byte Version = 2;
 
     // Клиент → выход
     public const byte Hello = 0x10;   // [ver u8][желаемая скорость, байт/с u32]
@@ -27,6 +28,13 @@ internal static class Proto
     public const byte Ack = 0x05;     // [sid u32][байт u32] — вернуть окно отправителю
     public const byte Udp = 0x06;     // [assoc u32][addr][датаграмма]
     public const byte UdpClose = 0x07;// [assoc u32]
+
+    // Вход: Hello = [0x10][ver][скорость u32][мой SteamID u64][длина билета u16][билет Steam]
+    public const byte Denied = 0x12;  // [код u8] — выход отказал, дальше соединение закрывается
+    public const byte DenyNotSharing = 1, DenyNotAllowed = 2, DenyAuthFailed = 3, DenyOldVersion = 4;
+
+    // Присутствие: клиент сообщает, кто он: [0x20][ver][SteamID u64]; ответ: [ver][раздаём ли][разрешено ли ему]
+    public const byte PresenceClaim = 0x20;
 
     /// <summary>Окно потока: столько байт можно отправить без подтверждения.</summary>
     public const int Window = 1024 * 1024;

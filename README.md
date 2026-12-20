@@ -56,6 +56,8 @@
 - `Tunnel/` — протокол туннеля: TCP-соединения мультиплексируются потоками с окном (flow control),
   UDP (игры, звонки, DNS) передаётся ненадёжными сообщениями. Выход не пускает в локальную сеть раздающего
   (роутер, localhost, 10.x, 192.168.x и т.д.) и на порт 25.
+- Вход: подключающийся предъявляет билет Steam (`GetAuthSessionTicket`), раздающий проверяет его через Steam
+  (`BeginAuthSession`) и только потом смотрит список разрешённых. Steam-сокеты не сообщают программе SteamID подключившегося.
 - `Net/SteamNet.cs` — Steam-сокеты в отдельном сетевом потоке, очередь отправки, запрет прямого соединения (ICE).
 - `Vpn/SingBox.cs` — конфиг и запуск [sing-box](https://github.com/SagerNet/sing-box) 1.14.10.
   Мимо туннеля, напрямую, идут: программы Steam и сам SteamVPN (иначе соединение замкнулось бы само на себя),
@@ -82,6 +84,7 @@ GitHub Actions ([release.yml](.github/workflows/release.yml)) скачает sin
 cd SteamVPN
 dotnet build
 dotnet run -- --selftest report.txt     # туннель через «петлю» без Steam: HTTPS, 20 МБ, параллельные запросы, UDP/DNS, запрет LAN, конфиг sing-box
+dotnet run -- --selftest-steam report.txt   # билет входа Steam: выдать и проверить (как это делает раздающий)
 dotnet publish -c Release -o ..\publish --self-contained true -p:DebugType=none   # как в релизе
 ```
 

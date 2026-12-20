@@ -26,6 +26,10 @@ internal static class Program
         var st = Array.IndexOf(args, "--selftest");
         if (st >= 0 && st + 1 < args.Length) return SelfTest.Run(args[st + 1]).GetAwaiter().GetResult();
 
+        // --selftest-steam <файл>: выдать и проверить билет входа Steam
+        var ss = Array.IndexOf(args, "--selftest-steam");
+        if (ss >= 0 && ss + 1 < args.Length) return SelfTest.RunSteamAuth(args[ss + 1]);
+
         ApplicationConfiguration.Initialize();
 
         // --connect <SteamID>: перезапуск с правами администратора и сразу подключение
