@@ -1,0 +1,92 @@
+name: Release
+
+# Новый релиз:  git tag v0.1.1  &&  git push origin v0.1.1
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  VPK_VERSION: 1.2.161 # должна совпадать с версией пакета Velopack в SteamVPN.csproj
+  PACK_ID: SteamVPN
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Версия из тега
+        shell: bash
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: sing-box (с проверкой контрольной суммы)
+        shell: pwsh
+        run: ./get-sing-box.ps1
+
+      - name: Сборка
+        run: dotnet publish SteamVPN/SteamVPN.csproj -c Release -r win-x64 --self-contained true -p:Version=${{ env.VERSION }} -p:DebugType=none -o publish
+
+      - name: Самопроверка туннеля
+        shell: pwsh
+        run: |
+          # Отчёт пишем вне publish, иначе он попадёт в установщик (программа переходит в свою папку)
+          $report = Join-Path $env:RUNNER_TEMP 'selftest.txt'
+          $p = Start-Process -FilePath publish/SteamVPN.exe -ArgumentList "--selftest `"$report`"" -Wait -PassThru
+          Get-Content $report -Encoding utf8
+          if ($p.ExitCode -ne 0) { Write-Warning "Самопроверка: есть ошибки (код $($p.ExitCode))" }
+
+      - name: Установка vpk
+        run: dotnet tool install -g vpk --version ${{ env.VPK_VERSION }}
+
+      - name: Скачать прошлый релиз (для дельта-обновлений)
+        continue-on-error: true
+        run: vpk download github --repoUrl https://github.com/${{ github.repository }} --token ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Описание релиза
+        shell: bash
+        run: |
+          cat > release-notes.md <<'NOTES'
+          ## Установка
+          Скачайте **SteamVPN-win-Setup.exe** ниже и запустите его. Программа установится и появится на рабочем столе и в меню «Пуск».
+          Дальше она обновляется сама.
+
+          Если Windows покажет «Windows защитила ваш компьютер», нажмите «Подробнее», затем «Выполнить в любом случае».
+
+          Нужен запущенный Steam с выполненным входом. Тот, кто подключается к другу, подтверждает права администратора:
+          они нужны для виртуального сетевого адаптера.
+          NOTES
+
+      - name: Упаковка Velopack
+        run: >
+          vpk pack
+          --packId ${{ env.PACK_ID }}
+          --packVersion ${{ env.VERSION }}
+          --packDir publish
+          --mainExe SteamVPN.exe
+          --packTitle SteamVPN
+          --packAuthors Fitchers
+          --icon SteamVPN/Assets/icon.ico
+          --releaseNotes release-notes.md
+
+      - name: Публикация в GitHub Releases
+        run: >
+          vpk upload github
+          --repoUrl https://github.com/${{ github.repository }}
+          --token ${{ secrets.GITHUB_TOKEN }}
+          --tag ${{ github.ref_name }}
+          --releaseName "SteamVPN ${{ env.VERSION }}"
+          --publish
+
+      - name: Убрать portable-архив из релиза (нужен только Setup.exe)
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release delete-asset "$GITHUB_REF_NAME" "${PACK_ID}-win-Portable.zip" --yes --repo "${{ github.repository }}"

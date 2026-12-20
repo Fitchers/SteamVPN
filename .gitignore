@@ -1,0 +1,6 @@
+bin/
+obj/
+publish/
+*.zip
+# sing-box скачивается скриптом get-sing-box.ps1 (и в GitHub Actions)
+SteamVPN/sing-box/sing-box.exe

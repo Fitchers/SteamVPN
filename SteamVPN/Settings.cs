@@ -1,0 +1,79 @@
+using System.Text.Json;
+
+namespace SteamVPN;
+
+/// <summary>Настройки: %AppData%\SteamVPN\settings.json</summary>
+internal sealed class Settings
+{
+    public static string DataDir { get; } =
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SteamVPN");
+
+    private static string FilePath => Path.Combine(DataDir, "settings.json");
+
+    /// <summary>Друзья (SteamID64), которым разрешено пользоваться моим интернетом.</summary>
+    public HashSet<ulong> Allowed { get; set; } = new();
+
+    /// <summary>Раздача включена (включится сама при следующем запуске).</summary>
+    public bool Sharing { get; set; }
+
+    /// <summary>Только через ретрансляторы Valve: провайдер и собеседник не видят IP друг друга.</summary>
+    public bool RelayOnly { get; set; } = true;
+
+    /// <summary>Скорость канала, МБ/с (байт/с = значение × 1 048 576).</summary>
+    public int SpeedMBps { get; set; } = 4;
+
+    /// <summary>У кого сидели в прошлый раз.</summary>
+    public ulong LastHost { get; set; }
+
+    public static Settings Load()
+    {
+        try
+        {
+            if (File.Exists(FilePath))
+                return JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new Settings();
+        }
+        catch { }
+        return new Settings();
+    }
+
+    public void Save()
+    {
+        try
+        {
+            Directory.CreateDirectory(DataDir);
+            File.WriteAllText(FilePath, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { }
+    }
+}
+
+/// <summary>Журнал событий для окна программы (из любых потоков).</summary>
+internal static class AppLog
+{
+    private static readonly System.Collections.Concurrent.ConcurrentQueue<string> Queue = new();
+
+    private static readonly object FileLock = new();
+    public static string FilePath => Path.Combine(Settings.DataDir, "log.txt");
+
+    public static void Write(string line)
+    {
+        var l = $"{DateTime.Now:HH:mm:ss}  {line}";
+        Queue.Enqueue(l);
+        try
+        {
+            lock (FileLock)
+            {
+                Directory.CreateDirectory(Settings.DataDir);
+                var fi = new FileInfo(FilePath);
+                if (fi.Exists && fi.Length > 2_000_000) fi.Delete();
+                File.AppendAllText(FilePath, $"{DateTime.Now:yyyy-MM-dd} {l}{Environment.NewLine}");
+            }
+        }
+        catch { }
+    }
+
+    public static IEnumerable<string> Drain()
+    {
+        while (Queue.TryDequeue(out var l)) yield return l;
+    }
+}

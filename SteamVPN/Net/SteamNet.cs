@@ -1,0 +1,334 @@
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
+using Steamworks;
+using Steamworks.Data;
+using SteamVPN.Tunnel;
+
+namespace SteamVPN.Net;
+
+/// <summary>
+/// Steam-сокеты (ISteamNetworkingSockets) с отдельным сетевым потоком. Все вызовы Steam-сети идут из него:
+/// приём сообщений, отправка из очередей, колбэки Steam. Соединение адресуется по SteamID,
+/// NAT пробивается сам, при невозможности — через ретрансляторы Valve (SDR).
+/// </summary>
+internal sealed class SteamNet : IDisposable
+{
+    public const int VirtualPort = 4242;
+
+    private readonly ConcurrentQueue<Action> _commands = new();
+    private readonly Thread _thread;
+    private volatile bool _running = true;
+    private readonly List<PeerLink> _links = new(); // только из сетевого потока
+
+    private SocketManager? _listen;
+    private ConnectionManager? _outgoing;
+
+    public SteamNet()
+    {
+        timeBeginPeriod(1);
+        _thread = new Thread(Loop) { IsBackground = true, Name = "SteamVPN net", Priority = ThreadPriority.AboveNormal };
+        _thread.Start();
+        Post(() =>
+        {
+            SteamNetworkingUtils.InitRelayNetworkAccess();
+            // Буфер отправки побольше: в туннеле много параллельных потоков
+            NetConfigs.SetGlobal(NetConfigs.SendBufferSize, 32 * 1024 * 1024);
+        });
+    }
+
+    /// <summary>Выполнить действие в сетевом потоке.</summary>
+    public void Post(Action a) => _commands.Enqueue(a);
+
+    public string RelayStatus => SteamNetworkingUtils.Status.ToString();
+
+    /// <summary>Только через ретрансляторы Valve: прямое соединение (ICE) запрещено, IP собеседника не виден.</summary>
+    public void SetRelayOnly(bool relayOnly, Action<bool>? applied = null) => Post(() =>
+    {
+        bool ok = NetConfigs.SetGlobal(NetConfigs.P2P_Transport_ICE_Enable, relayOnly ? 0 : NetConfigs.IceEnableAll);
+        applied?.Invoke(ok);
+    });
+
+    // ---------------- Раздача (сторона-выход) ----------------
+
+    /// <param name="accept">Решение о входящем: SteamID → пускать ли.</param>
+    /// <param name="connected">Соединение установлено: вернуть обработчик сообщений.</param>
+    public void StartListening(Func<SteamId, bool> accept, Func<PeerLink, Action<byte[]>> connected, Action<PeerLink, string> disconnected) => Post(() =>
+    {
+        if (_listen != null) return;
+        var sm = SteamNetworkingSockets.CreateRelaySocket<SocketManager>(VirtualPort);
+        sm.Interface = new ListenHandler(this, accept, connected, disconnected);
+        _listen = sm;
+    });
+
+    public void StopListening() => Post(() =>
+    {
+        if (_listen == null) return;
+        foreach (var l in _links.Where(l => l.Incoming).ToList()) l.CloseInternal("раздача выключена");
+        try { _listen.Close(); } catch { }
+        _listen = null;
+    });
+
+    private sealed class ListenHandler(SteamNet net, Func<SteamId, bool> accept,
+        Func<PeerLink, Action<byte[]>> connected, Action<PeerLink, string> disconnected) : ISocketManager
+    {
+        private readonly Dictionary<uint, PeerLink> _byConn = new();
+
+        public void OnConnecting(Connection c, ConnectionInfo info)
+        {
+            SteamId id = info.Identity.SteamId;
+            if (accept(id)) c.Accept();
+            else c.Close(false, 0, "not allowed");
+        }
+
+        public void OnConnected(Connection c, ConnectionInfo info)
+        {
+            var link = new PeerLink(net, c, info.Identity.SteamId, incoming: true);
+            link.Handler = connected(link);
+            _byConn[c.Id] = link;
+            net._links.Add(link);
+        }
+
+        public void OnDisconnected(Connection c, ConnectionInfo info)
+        {
+            if (_byConn.Remove(c.Id, out var link))
+            {
+                net._links.Remove(link);
+                link.MarkClosed();
+                disconnected(link, info.EndReason.ToString());
+            }
+            c.Close();
+        }
+
+        public void OnMessage(Connection c, NetIdentity identity, IntPtr data, int size, long messageNum, long recvTime, int channel)
+        {
+            if (_byConn.TryGetValue(c.Id, out var link)) link.Deliver(data, size);
+        }
+    }
+
+    // ---------------- Подключение к другу (клиент) ----------------
+
+    public void Connect(SteamId host, Action<PeerLink> connected, Action<string> failedOrClosed, Action<byte[]> onMessage) => Post(() =>
+    {
+        DisconnectInternal();
+        var cm = SteamNetworkingSockets.ConnectRelay<ConnectionManager>(host, VirtualPort);
+        var h = new ConnectHandler(this, host, connected, failedOrClosed, onMessage);
+        cm.Interface = h;
+        h.Manager = cm;
+        _outgoing = cm;
+    });
+
+    public void Disconnect() => Post(DisconnectInternal);
+
+    private void DisconnectInternal()
+    {
+        if (_outgoing == null) return;
+        var cm = _outgoing;
+        _outgoing = null;
+        foreach (var l in _links.Where(l => !l.Incoming).ToList()) { _links.Remove(l); l.MarkClosed(); }
+        try { cm.Close(); } catch { }
+    }
+
+    private sealed class ConnectHandler(SteamNet net, SteamId host, Action<PeerLink> connected, Action<string> closed, Action<byte[]> onMessage) : IConnectionManager
+    {
+        public ConnectionManager? Manager;
+        private PeerLink? _link;
+
+        public void OnConnecting(ConnectionInfo info) { }
+
+        public void OnConnected(ConnectionInfo info)
+        {
+            if (Manager == null || !ReferenceEquals(net._outgoing, Manager)) return;
+            _link = new PeerLink(net, Manager.Connection, host, incoming: false) { Handler = onMessage };
+            net._links.Add(_link);
+            connected(_link);
+        }
+
+        public void OnDisconnected(ConnectionInfo info)
+        {
+            if (_link != null) { net._links.Remove(_link); _link.MarkClosed(); }
+            bool current = Manager != null && ReferenceEquals(net._outgoing, Manager);
+            if (current) net._outgoing = null;
+            try { Manager?.Close(); } catch { }
+            if (current) closed(Describe(info));
+        }
+
+        public void OnMessage(IntPtr data, int size, long messageNum, long recvTime, int channel) => _link?.Deliver(data, size);
+
+        private static string Describe(ConnectionInfo info) => info.State switch
+        {
+            ConnectionState.ClosedByPeer => info.EndReason == NetConnectionEnd.App_Generic || (int)info.EndReason == 0
+                ? "друг закрыл соединение (раздача выключена или вас нет в списке разрешённых)"
+                : $"друг закрыл соединение ({info.EndReason})",
+            ConnectionState.ProblemDetectedLocally => $"не удалось связаться ({info.EndReason})",
+            _ => $"соединение закрыто ({info.State}, {info.EndReason})",
+        };
+    }
+
+    // ---------------- Сетевой поток ----------------
+
+    private void Loop()
+    {
+        while (_running)
+        {
+            bool busy = false;
+            try
+            {
+                while (_commands.TryDequeue(out var a)) { try { a(); } catch { } busy = true; }
+                SteamClient.RunCallbacks();
+                for (int i = 0; i < 8; i++)
+                {
+                    _listen?.Receive(256);
+                    _outgoing?.Receive(256);
+                }
+                foreach (var l in _links) busy |= l.Flush();
+            }
+            catch { }
+            if (!busy) Thread.Sleep(1);
+        }
+    }
+
+    public void Dispose()
+    {
+        Post(() => { DisconnectInternal(); try { _listen?.Close(); } catch { } _listen = null; });
+        Thread.Sleep(100);
+        _running = false;
+        _thread.Join(1000);
+        timeEndPeriod(1);
+    }
+
+    [DllImport("winmm.dll")] private static extern uint timeBeginPeriod(uint ms);
+    [DllImport("winmm.dll")] private static extern uint timeEndPeriod(uint ms);
+}
+
+/// <summary>
+/// Одно Steam-соединение с другом. Отправка из любых потоков складывается в очереди,
+/// сетевой поток отправляет их по порядку; если буфер Steam полон, надёжные сообщения ждут (порядок не нарушается),
+/// а ненадёжные (UDP) отбрасываются — как при перегрузке обычной сети.
+/// </summary>
+internal sealed class PeerLink : ILink
+{
+    private readonly SteamNet _net;
+    private readonly ConcurrentQueue<byte[]> _reliable = new();
+    private readonly ConcurrentQueue<byte[]> _unreliable = new();
+    private byte[]? _stalled;
+    private volatile bool _closed;
+    private long _queuedBytes;
+
+    public Connection Connection { get; }
+    public SteamId Peer { get; }
+    public bool Incoming { get; }
+    public Action<byte[]>? Handler { get; set; }
+    public bool Closed => _closed;
+    /// <summary>Сколько байт ждут отправки в очереди программы.</summary>
+    public long QueuedBytes => Interlocked.Read(ref _queuedBytes);
+
+    public PeerLink(SteamNet net, Connection c, SteamId peer, bool incoming)
+    {
+        _net = net;
+        Connection = c;
+        Peer = peer;
+        Incoming = incoming;
+    }
+
+    public void SendReliable(byte[] msg)
+    {
+        if (_closed) return;
+        Interlocked.Add(ref _queuedBytes, msg.Length);
+        _reliable.Enqueue(msg);
+    }
+
+    public void SendUnreliable(byte[] msg)
+    {
+        if (_closed || _unreliable.Count > 2048) return;
+        _unreliable.Enqueue(msg);
+    }
+
+    internal unsafe void Deliver(IntPtr data, int size)
+    {
+        if (size <= 0) return;
+        var b = new byte[size];
+        new ReadOnlySpan<byte>((void*)data, size).CopyTo(b);
+        try { Handler?.Invoke(b); } catch { }
+    }
+
+    /// <summary>Отправить накопленное (сетевой поток). true — что-то отправили.</summary>
+    internal bool Flush()
+    {
+        if (_closed) return false;
+        bool sent = false;
+        while (_unreliable.TryDequeue(out var u))
+        {
+            Connection.SendMessage(u, SendType.Unreliable | SendType.NoNagle);
+            sent = true;
+        }
+        while (true)
+        {
+            var m = _stalled;
+            if (m == null && !_reliable.TryDequeue(out m)) break;
+            var r = Connection.SendMessage(m, SendType.Reliable | SendType.NoNagle);
+            if (r == Result.LimitExceeded) { _stalled = m; break; }
+            _stalled = null;
+            Interlocked.Add(ref _queuedBytes, -m.Length);
+            sent = true;
+            if (r != Result.OK && r != Result.LimitExceeded) { /* соединение умирает — дождёмся OnDisconnected */ }
+        }
+        return sent;
+    }
+
+    /// <summary>Подробности соединения от Steam (маршрут, пинг, скорость). Вызывать через Post.</summary>
+    internal string DetailedStatus() { try { return Connection.DetailedStatus() ?? ""; } catch { return ""; } }
+
+    /// <summary>Задать скорость отправки этого соединения, байт/с (сетевой поток).</summary>
+    internal void SetSendRate(int bytesPerSec)
+    {
+        NetConfigs.SetConnection(Connection, NetConfigs.SendRateMin, bytesPerSec);
+        NetConfigs.SetConnection(Connection, NetConfigs.SendRateMax, bytesPerSec);
+    }
+
+    public void Close(string reason) => _net.Post(() => CloseInternal(reason));
+
+    internal void CloseInternal(string reason)
+    {
+        if (_closed) return;
+        _closed = true;
+        try { Connection.Close(false, 0, reason); } catch { }
+    }
+
+    internal void MarkClosed() => _closed = true;
+}
+
+/// <summary>
+/// Настройки сети Steam через плоский API steam_api64 (в Facepunch 2.3.3 нет нужных значений,
+/// например запрета ICE, — но сам клиент Steam их понимает).
+/// </summary>
+internal static class NetConfigs
+{
+    public const int SendBufferSize = 9;
+    public const int SendRateMin = 10;
+    public const int SendRateMax = 11;
+    public const int P2P_Transport_ICE_Enable = 104;
+    public const int IceEnableAll = 0x7fffffff;
+
+    public static bool SetGlobal(int config, int value)
+    {
+        try { return SteamAPI_ISteamNetworkingUtils_SetGlobalConfigValueInt32(SteamAPI_SteamNetworkingUtils_v003(), config, value); }
+        catch { return false; }
+    }
+
+    public static bool SetConnection(Connection c, int config, int value)
+    {
+        try { return SteamAPI_ISteamNetworkingUtils_SetConnectionConfigValueInt32(SteamAPI_SteamNetworkingUtils_v003(), c.Id, config, value); }
+        catch { return false; }
+    }
+
+    [DllImport("steam_api64", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr SteamAPI_SteamNetworkingUtils_v003();
+
+    [DllImport("steam_api64", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    private static extern bool SteamAPI_ISteamNetworkingUtils_SetGlobalConfigValueInt32(IntPtr self, int config, int value);
+
+    [DllImport("steam_api64", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    private static extern bool SteamAPI_ISteamNetworkingUtils_SetConnectionConfigValueInt32(IntPtr self, uint conn, int config, int value);
+}
