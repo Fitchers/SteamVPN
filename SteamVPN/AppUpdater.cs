@@ -29,6 +29,9 @@ internal sealed class AppUpdater
         ? _mgr!.CurrentVersion!.ToString()
         : Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "dev";
 
+    /// <summary>Ошибка последней проверки (нет сети, GitHub недоступен), иначе null.</summary>
+    public string? LastError { get; private set; }
+
     /// <summary>Версия, которая скачана и ждёт перезапуска.</summary>
     public string? ReadyVersion => _ready?.Version.ToString();
 
@@ -36,6 +39,7 @@ internal sealed class AppUpdater
     {
         if (!IsInstalled || _busy) return ReadyVersion;
         _busy = true;
+        LastError = null;
         try
         {
             if (_ready == null && _mgr!.UpdatePendingRestart is { } pending) _ready = pending;
@@ -48,7 +52,7 @@ internal sealed class AppUpdater
             }
             return ReadyVersion;
         }
-        catch { return ReadyVersion; }
+        catch (Exception e) { LastError = e.Message; return ReadyVersion; }
         finally { _busy = false; }
     }
 

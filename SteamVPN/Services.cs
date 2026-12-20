@@ -33,6 +33,8 @@ internal sealed class HostService
         _allowed = new HashSet<ulong>(settings.Allowed);
     }
 
+    public bool IsAllowed(ulong id) => _allowed.Contains(id);
+
     public void UpdateAllowed()
     {
         _allowed = new HashSet<ulong>(_settings.Allowed);
@@ -311,5 +313,52 @@ internal static class RouteInfo
         if (d.Contains("relay") || d.Contains("sdr")) return "через ретранслятор Valve";
         if (d.Contains("ice") || d.Contains("direct") || d.Contains("udp")) return "напрямую";
         return "?";
+    }
+}
+
+/// <summary>
+/// «Запущен ли SteamVPN у друга и раздаёт ли он» — спрашиваем напрямую через Steam-соединение.
+/// Работает и когда друг в невидимке: Steam показывает «не в сети», а SteamVPN отвечает.
+/// Проверяем только избранных (и того, у кого сидели в прошлый раз), раз в 15 секунд.
+/// </summary>
+internal sealed class PresenceService
+{
+    public sealed record Status(DateTime Seen, bool Hosting, bool AllowedForMe);
+
+    private static readonly TimeSpan Interval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan OnlineWindow = TimeSpan.FromSeconds(50);
+
+    private readonly SteamNet _net;
+    private readonly ConcurrentDictionary<ulong, Status> _status = new();
+    private DateTime _lastProbe = DateTime.MinValue;
+
+    public PresenceService(SteamNet net, HostService host, Settings settings)
+    {
+        _net = net;
+        // Наш ответ другу: [версия][раздаём ли][разрешено ли ему]
+        net.StartPresence(id => [Proto.Version, host.Enabled ? (byte)1 : (byte)0, host.IsAllowed(id.Value) ? (byte)1 : (byte)0]);
+    }
+
+    /// <summary>Ответил ли друг недавно (то есть SteamVPN у него запущен).</summary>
+    public Status? Get(ulong id) =>
+        _status.TryGetValue(id, out var s) && DateTime.Now - s.Seen < OnlineWindow ? s : null;
+
+    /// <summary>Проверить при следующем Tick, не дожидаясь интервала.</summary>
+    public void ProbeNow() => _lastProbe = DateTime.MinValue;
+
+    /// <summary>Вызывать из таймера интерфейса.</summary>
+    public void Tick(IEnumerable<ulong> watch)
+    {
+        if (DateTime.Now - _lastProbe < Interval) return;
+        _lastProbe = DateTime.Now;
+        foreach (var id in watch.Distinct())
+        {
+            var sid = new SteamId { Value = id };
+            _net.Probe(sid, answer =>
+            {
+                if (answer is { Length: >= 3 })
+                    _status[id] = new Status(DateTime.Now, answer[1] == 1, answer[2] == 1);
+            });
+        }
     }
 }

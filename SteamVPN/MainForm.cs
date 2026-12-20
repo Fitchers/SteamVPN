@@ -23,6 +23,13 @@ internal sealed class MainForm : Form
     private readonly Button _connectBtn = new() { Text = "Подключиться" };
     private readonly Button _ipBtn = new() { Text = "Проверить IP" };
     private readonly Button _detailsBtn = new() { Text = "Подробности" };
+    private readonly Button _favBtn = new() { Text = "★ В избранное" };
+    private readonly Button _updateBtn = new() { Text = "Проверить обновления" };
+    private readonly ContextMenuStrip _friendMenu = new();
+    private readonly ToolStripMenuItem _friendFavItem = new();
+    private readonly PresenceService _presence;
+    private bool _checkingUpdates;
+    private string _allowedKey = "";
     private readonly Label _clientStatus = new() { AutoSize = false };
 
     // Раздавать
@@ -47,6 +54,7 @@ internal sealed class MainForm : Form
     private readonly ToolStripMenuItem _trayDisconnect = new("Отключиться");
     private readonly ToolStripMenuItem _trayShare = new("Раздавать интернет") { CheckOnClick = true };
     private readonly ToolStripMenuItem _trayUpdate = new() { Visible = false };
+    private readonly ToolStripMenuItem _trayCheckUpdate = new("Проверить обновления");
     private readonly AppUpdater _updater = new();
     private bool _exiting, _trayHintShown;
     private string? _announcedUpdate;
@@ -57,6 +65,7 @@ internal sealed class MainForm : Form
         _net = new SteamNet();
         _host = new HostService(_net, _settings);
         _client = new ClientService(_net, _settings);
+        _presence = new PresenceService(_net, _host, _settings);
 
         Text = "SteamVPN" + (SingBox.IsAdmin ? " (администратор)" : "");
         Font = new Font("Segoe UI", 9.5f);
@@ -113,6 +122,27 @@ internal sealed class MainForm : Form
         _friends.DoubleClick += (_, _) => { if (_client.Current == ClientService.State.Idle) ToggleConnect(); };
         _ipBtn.Click += (_, _) => OpenUrl("https://2ip.ru");
         _detailsBtn.Click += (_, _) => ShowDetails();
+        _favBtn.Click += (_, _) => ToggleFavorite(_friends);
+        _friends.SelectedIndexChanged += (_, _) => UpdateFavButton();
+        _updateBtn.Click += async (_, _) => await CheckUpdatesManualAsync();
+
+        // Правый клик по другу: добавить/убрать из избранного (в обоих списках)
+        _friendMenu.Items.Add(_friendFavItem);
+        ListView? menuOwner = null;
+        _friendMenu.Opening += (_, e) =>
+        {
+            menuOwner = _friendMenu.SourceControl as ListView;
+            if (menuOwner == null || menuOwner.SelectedItems.Count == 0 || menuOwner.SelectedItems[0].Tag is not ulong id) { e.Cancel = true; return; }
+            _friendFavItem.Text = _settings.Favorites.Contains(id) ? "☆ Убрать из избранного" : "★ Добавить в избранное";
+        };
+        _friendFavItem.Click += (_, _) => { if (menuOwner != null) ToggleFavorite(menuOwner); };
+        _friends.ContextMenuStrip = _friendMenu;
+        _allowed.ContextMenuStrip = _friendMenu;
+        _allowed.MouseDown += (_, e) =>
+        {
+            // У списка с галочками выделяем строку и по правому клику, чтобы меню знало, о ком речь
+            if (e.Button == MouseButtons.Right && _allowed.GetItemAt(e.X, e.Y) is { } it) { it.Selected = true; it.Focused = true; }
+        };
 
         _timer.Tick += (_, _) => OnTimer();
         AppLog.Write($"Вы вошли в Steam как {SteamClient.Name}.");
@@ -121,8 +151,13 @@ internal sealed class MainForm : Form
 
     private void BuildLayout()
     {
-        _top.Dock = DockStyle.Top;
-        _top.Height = 30;
+        _top.Dock = DockStyle.Fill;
+        var topBar = new Panel { Dock = DockStyle.Top, Height = 36, Padding = new Padding(0, 3, 8, 3) };
+        _updateBtn.Dock = DockStyle.Right;
+        _updateBtn.AutoSize = true;
+        _updateBtn.Padding = new Padding(6, 0, 6, 0);
+        topBar.Controls.Add(_top);
+        topBar.Controls.Add(_updateBtn);
         _top.Padding = new Padding(10, 7, 10, 0);
 
         // --- Вкладка «Подключиться» ---
@@ -131,8 +166,8 @@ internal sealed class MainForm : Form
         _friends.Columns.Add("Статус", 300);
         _friends.Dock = DockStyle.Fill;
         var connectBar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 42, Padding = new Padding(0, 6, 0, 0) };
-        foreach (var b in new[] { _connectBtn, _ipBtn, _detailsBtn }) { b.AutoSize = true; b.Height = 30; b.Padding = new Padding(8, 0, 8, 0); }
-        connectBar.Controls.AddRange([_connectBtn, _ipBtn, _detailsBtn]);
+        foreach (var b in new[] { _connectBtn, _favBtn, _ipBtn, _detailsBtn }) { b.AutoSize = true; b.Height = 30; b.Padding = new Padding(8, 0, 8, 0); }
+        connectBar.Controls.AddRange([_connectBtn, _favBtn, _ipBtn, _detailsBtn]);
         _clientStatus.Dock = DockStyle.Bottom;
         _clientStatus.Height = 52;
         _clientStatus.Padding = new Padding(0, 6, 0, 0);
@@ -190,7 +225,7 @@ internal sealed class MainForm : Form
 
         Controls.Add(_tabs);
         Controls.Add(bottom);
-        Controls.Add(_top);
+        Controls.Add(topBar);
     }
 
     protected override void OnShown(EventArgs e)
@@ -253,6 +288,7 @@ internal sealed class MainForm : Form
         }
 
         _client.Tick();
+        _presence.Tick(PresenceWatch());
         if (_tick % 7200 == 0) _ = CheckUpdatesAsync(); // раз в 2 часа
         if (_tick % 5 == 0)
         {
@@ -303,41 +339,126 @@ internal sealed class MainForm : Form
         var rows = friends
             .Select(f =>
             {
-                bool hosting = false;
-                try { hosting = f.GetRichPresence("steamvpn") == "host"; } catch { }
-                return (f, hosting);
+                bool steamHosting = false;
+                try { steamHosting = f.GetRichPresence("steamvpn") == "host"; } catch { }
+                var p = _presence.Get(f.Id.Value);
+                bool fav = _settings.Favorites.Contains(f.Id.Value);
+                bool hosting = steamHosting || p?.Hosting == true;
+                bool online = f.IsOnline || p != null;
+                return (f, fav, hosting, online, p);
             })
-            .OrderByDescending(x => x.hosting).ThenByDescending(x => x.f.IsOnline).ThenBy(x => x.f.Name, StringComparer.CurrentCultureIgnoreCase)
+            .OrderByDescending(x => x.fav).ThenByDescending(x => x.hosting).ThenByDescending(x => x.online)
+            .ThenBy(x => x.f.Name, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
 
         // Подключиться
         ulong? sel = _friends.SelectedItems.Count > 0 ? _friends.SelectedItems[0].Tag as ulong? : null;
         sel ??= _settings.LastHost != 0 ? _settings.LastHost : null;
+        int top = _friends.TopItem?.Index ?? 0;
         _friends.BeginUpdate();
         _friends.Items.Clear();
-        foreach (var (f, hosting) in rows)
+        foreach (var (f, fav, hosting, online, p) in rows)
         {
-            var status = hosting ? "раздаёт интернет" : f.IsOnline ? "в сети" : "не в сети";
-            var it = new ListViewItem([f.Name, status]) { Tag = f.Id.Value };
+            string status;
+            if (hosting)
+            {
+                status = "раздаёт интернет";
+                if (p != null && !p.AllowedForMe) status += " · вас нет в его списке разрешённых";
+            }
+            else if (p != null) status = "SteamVPN запущен, но не раздаёт";
+            else status = f.IsOnline ? "в сети" : "не в сети";
+            if (p != null && !f.IsOnline) status += " · в невидимке";
+
+            var it = new ListViewItem([(fav ? "★ " : "") + f.Name, status]) { Tag = f.Id.Value };
             if (hosting) it.Font = new Font(_friends.Font, FontStyle.Bold);
-            else if (!f.IsOnline) it.ForeColor = SystemColors.GrayText;
+            else if (!online) it.ForeColor = SystemColors.GrayText;
             _friends.Items.Add(it);
             if (sel == f.Id.Value) it.Selected = true;
         }
         _friends.EndUpdate();
+        if (top > 0 && top < _friends.Items.Count) { try { _friends.TopItem = _friends.Items[top]; } catch { } }
+        UpdateFavButton();
 
-        // Раздавать: список разрешённых (только при изменении состава друзей)
-        var ids = rows.Select(r => r.f.Id.Value).OrderBy(x => x).ToList();
-        var have = _allowed.Items.Cast<ListViewItem>().Select(i => (ulong)i.Tag!).OrderBy(x => x).ToList();
-        if (!ids.SequenceEqual(have))
+        // Раздавать: список разрешённых (перестраиваем только при изменении состава друзей или избранного)
+        var ordered = rows.OrderByDescending(r => r.fav).ThenBy(r => r.f.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+        var key = string.Join(",", ordered.Select(r => (r.fav ? "*" : "") + r.f.Id.Value));
+        if (key != _allowedKey)
         {
+            _allowedKey = key;
             _fillingAllowed = true;
             _allowed.BeginUpdate();
             _allowed.Items.Clear();
-            foreach (var (f, _) in rows.OrderBy(r => r.f.Name, StringComparer.CurrentCultureIgnoreCase))
-                _allowed.Items.Add(new ListViewItem(f.Name) { Tag = f.Id.Value, Checked = _settings.Allowed.Contains(f.Id.Value) });
+            foreach (var r in ordered)
+                _allowed.Items.Add(new ListViewItem((r.fav ? "★ " : "") + r.f.Name) { Tag = r.f.Id.Value, Checked = _settings.Allowed.Contains(r.f.Id.Value) });
             _allowed.EndUpdate();
             _fillingAllowed = false;
+        }
+    }
+
+    /// <summary>Чей SteamVPN проверяем напрямую: избранные и тот, у кого сидели в прошлый раз.</summary>
+    private IEnumerable<ulong> PresenceWatch()
+    {
+        foreach (var id in _settings.Favorites) yield return id;
+        if (_settings.LastHost != 0) yield return _settings.LastHost;
+    }
+
+    private void ToggleFavorite(ListView list)
+    {
+        if (list.SelectedItems.Count == 0 || list.SelectedItems[0].Tag is not ulong id)
+        {
+            MessageBox.Show(this, "Выберите друга в списке.", "SteamVPN");
+            return;
+        }
+        if (!_settings.Favorites.Remove(id)) _settings.Favorites.Add(id);
+        _settings.Save();
+        if (_settings.Favorites.Contains(id)) _presence.ProbeNow();
+        RefreshFriends();
+    }
+
+    private void UpdateFavButton()
+    {
+        bool fav = _friends.SelectedItems.Count > 0 && _friends.SelectedItems[0].Tag is ulong id && _settings.Favorites.Contains(id);
+        _favBtn.Text = fav ? "☆ Убрать из избранного" : "★ В избранное";
+    }
+
+    /// <summary>Кнопка «Проверить обновления»: проверить, скачать и предложить перезапуститься.</summary>
+    private async Task CheckUpdatesManualAsync()
+    {
+        if (_checkingUpdates) return;
+        if (!_updater.IsInstalled)
+        {
+            MessageBox.Show(this, "Обновления работают в установленной версии SteamVPN (через SteamVPN-win-Setup.exe).\n" +
+                                  "Эта копия запущена из папки сборки.", "SteamVPN", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        _checkingUpdates = true;
+        _updateBtn.Enabled = false;
+        _trayCheckUpdate.Enabled = false;
+        _updateBtn.Text = "Проверяем…";
+        try
+        {
+            var v = await _updater.CheckAndDownloadAsync();
+            if (v == null)
+            {
+                if (_updater.LastError != null)
+                    MessageBox.Show(this, "Не удалось проверить обновления: " + _updater.LastError, "SteamVPN", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                else
+                    MessageBox.Show(this, $"У вас последняя версия: v{_updater.Version}.", "SteamVPN", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            AnnounceUpdate(v, balloon: false);
+            var warn = _client.Current != ClientService.State.Idle || _host.Peers.Count > 0
+                ? "\n\nСоединения на время перезапуска прервутся." : "";
+            var r = MessageBox.Show(this, $"Скачана новая версия v{v}.\nПерезапустить SteamVPN и установить её сейчас?{warn}",
+                "SteamVPN", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (r == DialogResult.Yes && _updater.ScheduleRestart()) ExitApp();
+        }
+        finally
+        {
+            _checkingUpdates = false;
+            _updateBtn.Enabled = true;
+            _trayCheckUpdate.Enabled = true;
+            _updateBtn.Text = _announcedUpdate != null ? $"Установить v{_announcedUpdate}" : "Проверить обновления";
         }
     }
 
@@ -392,10 +513,11 @@ internal sealed class MainForm : Form
         _trayShare.CheckedChanged += (_, _) => { if (_shareChk.Checked != _trayShare.Checked) _shareChk.Checked = _trayShare.Checked; };
         _shareChk.CheckedChanged += (_, _) => { if (_trayShare.Checked != _shareChk.Checked) _trayShare.Checked = _shareChk.Checked; };
         _trayUpdate.Click += (_, _) => { if (_updater.ScheduleRestart()) ExitApp(); };
+        _trayCheckUpdate.Click += async (_, _) => { ShowFromTray(); await CheckUpdatesManualAsync(); };
         var exit = new ToolStripMenuItem("Выход");
         exit.Click += (_, _) => ExitApp();
         _trayMenu.Items.AddRange([open, _trayStatus, new ToolStripSeparator(), _trayDisconnect, _trayShare,
-            new ToolStripSeparator(), _trayUpdate, exit]);
+            new ToolStripSeparator(), _trayUpdate, _trayCheckUpdate, exit]);
         _trayMenu.Opening += (_, _) =>
         {
             _trayStatus.Text = TrayStatus();
@@ -430,13 +552,21 @@ internal sealed class MainForm : Form
 
     private async Task CheckUpdatesAsync()
     {
+        if (_checkingUpdates) return;
         var v = await _updater.CheckAndDownloadAsync();
-        if (v == null || v == _announcedUpdate || IsDisposed) return;
+        if (v != null && !IsDisposed) AnnounceUpdate(v, balloon: true);
+    }
+
+    private void AnnounceUpdate(string v, bool balloon)
+    {
+        if (v == _announcedUpdate) return;
         _announcedUpdate = v;
         _trayUpdate.Text = $"Обновить до v{v} и перезапустить";
         _trayUpdate.Visible = true;
-        AppLog.Write($"Скачана новая версия v{v}. Она поставится при следующем запуске, или выберите «Обновить» в меню значка в трее.");
-        _tray.ShowBalloonTip(8000, "SteamVPN", $"Готово обновление до v{v}. Оно установится при следующем запуске, или выберите «Обновить» в меню значка.", ToolTipIcon.Info);
+        _updateBtn.Text = $"Установить v{v}";
+        AppLog.Write($"Скачана новая версия v{v}. Она поставится при следующем запуске, или нажмите «Установить v{v}».");
+        if (balloon)
+            _tray.ShowBalloonTip(8000, "SteamVPN", $"Готово обновление до v{v}. Оно установится при следующем запуске, или выберите «Обновить» в меню значка.", ToolTipIcon.Info);
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)

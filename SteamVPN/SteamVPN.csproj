@@ -11,7 +11,7 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Product>SteamVPN</Product>
     <AssemblyName>SteamVPN</AssemblyName>
     <RootNamespace>SteamVPN</RootNamespace>

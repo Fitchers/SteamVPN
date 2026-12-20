@@ -13,6 +13,9 @@ internal sealed class Settings
     /// <summary>Друзья (SteamID64), которым разрешено пользоваться моим интернетом.</summary>
     public HashSet<ulong> Allowed { get; set; } = new();
 
+    /// <summary>Избранные друзья (SteamID64): всегда вверху списков, их SteamVPN проверяется напрямую (видно и в невидимке).</summary>
+    public HashSet<ulong> Favorites { get; set; } = new();
+
     /// <summary>Раздача включена (включится сама при следующем запуске).</summary>
     public bool Sharing { get; set; }
 

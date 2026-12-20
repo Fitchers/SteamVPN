@@ -68,6 +68,93 @@ internal sealed class SteamNet : IDisposable
         _listen = null;
     });
 
+    // ---------------- Присутствие: «запущен ли SteamVPN у друга» (работает и в невидимке) ----------------
+
+    public const int PresencePort = 4243;
+    private SocketManager? _presenceListen;
+    private readonly List<(ConnectionManager Cm, ProbeHandler H)> _probes = new(); // только из сетевого потока
+
+    /// <summary>Отвечать друзьям на проверку присутствия. answer(SteamID) — ответ для этого друга.</summary>
+    public void StartPresence(Func<SteamId, byte[]> answer) => Post(() =>
+    {
+        if (_presenceListen != null) return;
+        var sm = SteamNetworkingSockets.CreateRelaySocket<SocketManager>(PresencePort);
+        sm.Interface = new PresenceHandler(answer);
+        _presenceListen = sm;
+    });
+
+    private sealed class PresenceHandler(Func<SteamId, byte[]> answer) : ISocketManager
+    {
+        public void OnConnecting(Connection c, ConnectionInfo info)
+        {
+            SteamId id = info.Identity.SteamId;
+            bool friend = false;
+            try { friend = new Friend(id).IsFriend; } catch { }
+            if (friend) c.Accept(); else c.Close(false, 0, "not a friend");
+        }
+
+        public void OnConnected(Connection c, ConnectionInfo info)
+        {
+            c.SendMessage(answer(info.Identity.SteamId), SendType.Reliable | SendType.NoNagle);
+            // Ответ ушёл — дальше соединение не нужно (linger: Steam сначала доставит ответ)
+            c.Close(true, 0, "done");
+        }
+
+        public void OnDisconnected(Connection c, ConnectionInfo info) => c.Close();
+        public void OnMessage(Connection c, NetIdentity identity, IntPtr data, int size, long messageNum, long recvTime, int channel) { }
+    }
+
+    /// <summary>Спросить у друга, запущен ли SteamVPN и раздаёт ли он. result(null) — не ответил.</summary>
+    public void Probe(SteamId friend, Action<byte[]?> result) => Post(() =>
+    {
+        // Не больше одной проверки одного друга одновременно
+        if (_probes.Any(p => p.H.Friend == friend)) return;
+        var cm = SteamNetworkingSockets.ConnectRelay<ConnectionManager>(friend, PresencePort);
+        var h = new ProbeHandler(friend, result) { Started = DateTime.UtcNow };
+        cm.Interface = h;
+        _probes.Add((cm, h));
+    });
+
+    private sealed class ProbeHandler(SteamId friend, Action<byte[]?> result) : IConnectionManager
+    {
+        public SteamId Friend => friend;
+        public DateTime Started;
+        public bool Done;
+
+        public void Finish(byte[]? answer)
+        {
+            if (Done) return;
+            Done = true;
+            try { result(answer); } catch { }
+        }
+
+        public void OnConnecting(ConnectionInfo info) { }
+        public void OnConnected(ConnectionInfo info) { }
+        public void OnDisconnected(ConnectionInfo info) => Finish(null);
+
+        public unsafe void OnMessage(IntPtr data, int size, long messageNum, long recvTime, int channel)
+        {
+            var b = new byte[size];
+            new ReadOnlySpan<byte>((void*)data, size).CopyTo(b);
+            Finish(b);
+        }
+    }
+
+    private void PumpProbes()
+    {
+        for (int i = _probes.Count - 1; i >= 0; i--)
+        {
+            var (cm, h) = _probes[i];
+            try { cm.Receive(16); } catch { }
+            if (!h.Done && DateTime.UtcNow - h.Started > TimeSpan.FromSeconds(20)) h.Finish(null);
+            if (h.Done)
+            {
+                try { cm.Close(); } catch { }
+                _probes.RemoveAt(i);
+            }
+        }
+    }
+
     private sealed class ListenHandler(SteamNet net, Func<SteamId, bool> accept,
         Func<PeerLink, Action<byte[]>> connected, Action<PeerLink, string> disconnected) : ISocketManager
     {
@@ -180,6 +267,8 @@ internal sealed class SteamNet : IDisposable
                     _listen?.Receive(256);
                     _outgoing?.Receive(256);
                 }
+                _presenceListen?.Receive(16);
+                PumpProbes();
                 foreach (var l in _links) busy |= l.Flush();
             }
             catch { }
@@ -189,7 +278,16 @@ internal sealed class SteamNet : IDisposable
 
     public void Dispose()
     {
-        Post(() => { DisconnectInternal(); try { _listen?.Close(); } catch { } _listen = null; });
+        Post(() =>
+        {
+            DisconnectInternal();
+            try { _listen?.Close(); } catch { }
+            _listen = null;
+            try { _presenceListen?.Close(); } catch { }
+            _presenceListen = null;
+            foreach (var (cm, _) in _probes) { try { cm.Close(); } catch { } }
+            _probes.Clear();
+        });
         Thread.Sleep(100);
         _running = false;
         _thread.Join(1000);
